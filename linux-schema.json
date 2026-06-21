@@ -1,0 +1,68 @@
+use rusqlite::Connection;
+
+use crate::error::AppError;
+
+/// Minimum occurrences to qualify as a recurring payment.
+const MIN_OCCURRENCES: usize = 3;
+
+pub fn detect_recurring(conn: &Connection) -> Result<RecurringSummary, AppError> {
+    struct TxnRow { id: i64, txn_date: String, amount_paise: i64, txn_type: String,
+                    upi_handle: Option<String>, normalized_counterparty: Option<String> }
+
+    let mut stmt = conn.prepare(
+        "SELECT id, txn_date, amount_paise, txn_type, upi_handle, normalized_counterparty
+         FROM transactions ORDER BY txn_date ASC")?;
+    let rows: Vec<TxnRow> = stmt.query_map([], |row| Ok(TxnRow {
+        id: row.get(0)?, txn_date: row.get(1)?, amount_paise: row.get(2)?,
+        txn_type: row.get(3)?, upi_handle: row.get(4)?, normalized_counterparty: row.get(5)?,
+    }))?.collect::<Result<Vec<_>, _>>()?;
+
+    use std::collections::HashMap;
+    let mut groups: HashMap<(String, i64, String), Vec<(i64, u32)>> = HashMap::new();
+    for row in &rows {
+        let key = row.upi_handle.clone().or_else(|| row.normalized_counterparty.clone()).unwrap_or_default();
+        if key.is_empty() { continue; }
+        let day = extract_day(&row.txn_date);
+        groups.entry((key, row.amount_paise, row.txn_type.clone())).or_default().push((row.id, day));
+    }
+
+    let _now = unix_now();
+    let mut groups_created = 0u32;
+    let mut transactions_tagged = 0u32;
+
+    for ((counterparty, amount_paise, txn_type), occurrences) in &groups {
+        if occurrences.len() < MIN_OCCURRENCES { continue; }
+        let days: Vec<u32> = occurrences.iter().map(|(_, d)| *d).collect();
+        let first_day = days[0];
+        if !days.iter().all(|&d| d == first_day) { continue; }
+
+        let existing: Option<i64> = conn.query_row(
+            "SELECT id FROM recurring_groups WHERE amount_paise=?1 AND txn_type=?2 AND day_of_month=?3 AND label=?4",
+            rusqlite::params![amount_paise, txn_type, first_day, counterparty], |row| row.get(0)).ok();
+
+        let group_id = if let Some(gid) = existing { gid } else {
+            conn.execute(
+                "INSERT INTO recurring_groups (label,amount_paise,day_of_month,txn_type,merchant_id,is_active)
+                 VALUES (?1,?2,?3,?4,NULL,1)",
+                rusqlite::params![counterparty, amount_paise, first_day, txn_type])?;
+            groups_created += 1;
+            conn.last_insert_rowid()
+        };
+        for (txn_id, _) in occurrences {
+            conn.execute("UPDATE transactions SET recurring_group_id=?1 WHERE id=?2 AND recurring_group_id IS NULL",
+                rusqlite::params![group_id, txn_id])?;
+            transactions_tagged += 1;
+        }
+    }
+    Ok(RecurringSummary { groups_created, transactions_tagged })
+}
+
+fn extract_day(date: &str) -> u32 {
+    date.split('-').nth(2).and_then(|d| d.parse().ok()).unwrap_or(0)
+}
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct RecurringSummary { pub groups_created: u32, pub transactions_tagged: u32 }

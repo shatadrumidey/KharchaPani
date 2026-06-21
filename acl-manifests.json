@@ -1,0 +1,179 @@
+use rusqlite::Connection;
+use strsim::jaro_winkler;
+
+use crate::error::AppError;
+
+/// Similarity threshold for Jaro-Winkler clustering.
+/// Transactions whose normalized counterparty exceeds this are grouped together.
+const JW_THRESHOLD: f64 = 0.85;
+
+/// Pass 1 + Pass 2 merchant clustering.
+///
+/// Pass 1: Exact UPI handle matching — group all transactions that share the same
+///         `upi_handle` under a single merchant cluster.
+///
+/// Pass 2: Jaro-Winkler similarity on `normalized_counterparty` (≥ 0.85 threshold)
+///         — catches the same merchant appearing with slightly different truncated names
+///         (e.g. "Euron Etg" and "Euronet G").
+///
+/// Both passes write to `merchants` + `merchant_mappings` with `confirmed_by_user = 0`.
+/// Existing user-confirmed mappings are never overwritten.
+pub fn run_clustering(conn: &Connection) -> Result<ClusteringSummary, AppError> {
+    let mut merchants_created: u32 = 0;
+    let mut mappings_created: u32 = 0;
+
+    // ── Pass 1: Exact UPI handle grouping ────────────────────────────────────
+    // Collect all distinct UPI handles that have no confirmed merchant mapping yet
+    let unconfirmed_handles: Vec<(String, String)> = conn.prepare(
+        "SELECT DISTINCT t.upi_handle, COALESCE(t.normalized_counterparty, t.upi_handle)
+         FROM transactions t
+         WHERE t.upi_handle IS NOT NULL
+           AND t.merchant_id IS NULL
+         ORDER BY t.upi_handle",
+    )?.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+    .collect::<Result<Vec<_>, _>>()?;
+
+    let now = chrono_now();
+    for (handle, display_name) in &unconfirmed_handles {
+        // Check if a merchant mapping already exists for this handle
+        let existing: Option<i64> = conn
+            .query_row(
+                "SELECT merchant_id FROM merchant_mappings WHERE upi_handle = ?1 LIMIT 1",
+                [handle],
+                |row| row.get(0),
+            )
+            .ok();
+
+        let merchant_id = if let Some(id) = existing {
+            id
+        } else {
+            // Create a new tentative merchant
+            conn.execute(
+                "INSERT INTO merchants (display_name, category, created_at, updated_at)
+                 VALUES (?1, NULL, ?2, ?2)",
+                rusqlite::params![display_name, now],
+            )?;
+            let id = conn.last_insert_rowid();
+            merchants_created += 1;
+
+            conn.execute(
+                "INSERT OR IGNORE INTO merchant_mappings
+                     (merchant_id, raw_pattern, upi_handle, confirmed_by_user)
+                 VALUES (?1, NULL, ?2, 0)",
+                rusqlite::params![id, handle],
+            )?;
+            mappings_created += 1;
+            id
+        };
+
+        // Tag all transactions with this UPI handle
+        conn.execute(
+            "UPDATE transactions SET merchant_id = ?1
+             WHERE upi_handle = ?2 AND merchant_id IS NULL",
+            rusqlite::params![merchant_id, handle],
+        )?;
+    }
+
+    // ── Pass 2: Jaro-Winkler on normalized_counterparty ──────────────────────
+    // Collect all distinct counterparty names that still have no merchant
+    let unmatched: Vec<String> = conn.prepare(
+        "SELECT DISTINCT normalized_counterparty
+         FROM transactions
+         WHERE normalized_counterparty IS NOT NULL
+           AND merchant_id IS NULL
+         ORDER BY normalized_counterparty",
+    )?.query_map([], |row| row.get::<_, String>(0))?
+    .collect::<Result<Vec<_>, _>>()?;
+
+    let mut clusters: Vec<(i64, String)> = conn.prepare(
+        "SELECT id, display_name FROM merchants
+         WHERE id NOT IN (
+            SELECT merchant_id FROM merchant_mappings WHERE confirmed_by_user = 1
+         )",
+    )?.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+    .collect::<Result<Vec<_>, _>>()?;
+
+    for name in &unmatched {
+        // Find the best matching existing cluster
+        let best = clusters.iter().max_by(|(_, a), (_, b)| {
+            jaro_winkler(name, a)
+                .partial_cmp(&jaro_winkler(name, b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        let merchant_id: i64 = if let Some((cluster_id, cluster_name)) = best {
+            if jaro_winkler(name, cluster_name) >= JW_THRESHOLD {
+                // Attach to existing cluster
+                conn.execute(
+                    "INSERT OR IGNORE INTO merchant_mappings
+                         (merchant_id, raw_pattern, upi_handle, confirmed_by_user)
+                     VALUES (?1, ?2, NULL, 0)",
+                    rusqlite::params![cluster_id, name],
+                )?;
+                mappings_created += 1;
+                *cluster_id
+            } else {
+                // No good match — create a new cluster
+                conn.execute(
+                    "INSERT INTO merchants (display_name, category, created_at, updated_at)
+                     VALUES (?1, NULL, ?2, ?2)",
+                    rusqlite::params![name, now],
+                )?;
+                let new_id = conn.last_insert_rowid();
+                merchants_created += 1;
+                conn.execute(
+                    "INSERT OR IGNORE INTO merchant_mappings
+                         (merchant_id, raw_pattern, upi_handle, confirmed_by_user)
+                     VALUES (?1, ?2, NULL, 0)",
+                    rusqlite::params![new_id, name],
+                )?;
+                mappings_created += 1;
+                clusters.push((new_id, name.clone()));
+                new_id
+            }
+        } else {
+            // No clusters at all yet
+            conn.execute(
+                "INSERT INTO merchants (display_name, category, created_at, updated_at)
+                 VALUES (?1, NULL, ?2, ?2)",
+                rusqlite::params![name, now],
+            )?;
+            let new_id = conn.last_insert_rowid();
+            merchants_created += 1;
+            conn.execute(
+                "INSERT OR IGNORE INTO merchant_mappings
+                     (merchant_id, raw_pattern, upi_handle, confirmed_by_user)
+                 VALUES (?1, ?2, NULL, 0)",
+                rusqlite::params![new_id, name],
+            )?;
+            mappings_created += 1;
+            clusters.push((new_id, name.clone()));
+            new_id
+        };
+
+        // Tag unmerchanted transactions matching this counterparty name
+        conn.execute(
+            "UPDATE transactions SET merchant_id = ?1
+             WHERE normalized_counterparty = ?2 AND merchant_id IS NULL",
+            rusqlite::params![merchant_id, name],
+        )?;
+    }
+
+    Ok(ClusteringSummary {
+        merchants_created,
+        mappings_created,
+    })
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct ClusteringSummary {
+    pub merchants_created: u32,
+    pub mappings_created: u32,
+}
+
+fn chrono_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}

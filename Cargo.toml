@@ -1,0 +1,95 @@
+use std::path::Path;
+use google_drive3::{api::File, DriveHub};
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_rustls::HttpsConnector;
+use hyper_util::client::legacy::Client;
+use http_body_util::BodyExt;
+use crate::error::AppError;
+use tauri::Manager;
+
+pub struct DriveClient {
+    hub: DriveHub<HttpsConnector<HttpConnector>>,
+}
+
+impl DriveClient {
+    pub async fn new(app_handle: &tauri::AppHandle) -> Result<Self, AppError> {
+        let secret = yup_oauth2::read_application_secret("client_secret.json")
+            .await
+            .map_err(|e| AppError::Internal(format!("Failed to read client_secret.json: {}", e)))?;
+
+        let token_cache = app_handle.path().app_data_dir()
+            .map_err(|e| AppError::Internal(e.to_string()))?
+            .join("token_cache.json");
+
+        let auth = yup_oauth2::InstalledFlowAuthenticator::builder(
+            secret,
+            yup_oauth2::InstalledFlowReturnMethod::HTTPRedirect,
+        )
+        .persist_tokens_to_disk(token_cache)
+        .build()
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to build authenticator: {}", e)))?;
+
+        let https = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_native_roots()
+            .map_err(|e| AppError::Internal(e.to_string()))?
+            .https_or_http()
+            .enable_http1()
+            .build();
+
+        let client = Client::builder(hyper_util::rt::TokioExecutor::new())
+            .build(https);
+
+        let hub = DriveHub::new(client, auth);
+        Ok(Self { hub })
+    }
+
+    pub async fn upload_backup(&self, local_path: &Path) -> Result<String, AppError> {
+        let mut file = File::default();
+        file.name = Some("kharcha_backup.db".to_string());
+        file.parents = Some(vec!["appDataFolder".to_string()]);
+
+        let req = self.hub.files().create(file);
+        let (_, res) = req.upload(
+            std::fs::File::open(local_path).map_err(|e| AppError::Internal(e.to_string()))?,
+            "application/x-sqlite3".parse().unwrap(),
+        )
+        .await
+        .map_err(|e| AppError::SyncError(format!("Upload failed: {}", e)))?;
+
+        Ok(res.id.unwrap_or_default())
+    }
+
+    pub async fn download_backup(&self, file_id: &str, destination: &Path) -> Result<(), AppError> {
+        let (response, _) = self.hub.files().get(file_id)
+            .param("alt", "media")
+            .doit()
+            .await
+            .map_err(|e| AppError::SyncError(format!("Download failed: {}", e)))?;
+
+        let mut dest_file = std::fs::File::create(destination)
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        
+        let body_bytes = response.into_body().collect()
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?
+            .to_bytes();
+
+        use std::io::Write;
+        dest_file.write_all(&body_bytes)
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+
+        Ok(())
+    }
+
+    pub async fn find_backup(&self) -> Result<Option<String>, AppError> {
+        let (_, list) = self.hub.files().list()
+            .spaces("appDataFolder")
+            .q("name = 'kharcha_backup.db'")
+            .doit()
+            .await
+            .map_err(|e| AppError::SyncError(format!("Search failed: {}", e)))?;
+
+        Ok(list.files.and_then(|files| files.first().and_then(|f| f.id.clone())))
+    }
+}

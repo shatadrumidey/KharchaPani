@@ -1,0 +1,32 @@
+use rusqlite::Connection;
+use std::sync::{atomic::AtomicBool, Mutex};
+
+/// Global application state managed by Tauri.
+/// The database connection is wrapped in a Mutex to allow safe concurrent
+/// access from async Tauri command handlers.
+pub struct AppState {
+    /// The active SQLCipher database connection, or None if the app is locked.
+    pub db: Mutex<Option<Connection>>,
+
+    /// The derived encryption key hex, stored for DB reopen after sync.
+    pub key_hex: Mutex<Option<String>>,
+
+    /// Whether the app has been unlocked by the user.
+    pub is_unlocked: AtomicBool,
+}
+
+impl AppState {
+    pub fn new() -> Self {
+        Self {
+            db: Mutex::new(None),
+            key_hex: Mutex::new(None),
+            is_unlocked: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
